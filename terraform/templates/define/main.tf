@@ -190,6 +190,11 @@ resource "coder_agent" "main" {
     # Lets api-python's own `task build` print the exact port-forward command —
     # unset when api-python is run standalone outside a Coder workspace.
     CODER_WORKSPACE_NAME = data.coder_workspace.me.name
+    # Same mechanism as the coder-login module — lets the agent-firewall
+    # wrapper's `coder-no-caps` binary authenticate to submit audit logs,
+    # without a separate `coder login` step.
+    CODER_SESSION_TOKEN = data.coder_workspace_owner.me.session_token
+    CODER_URL           = data.coder_workspace.me.access_url
   }
 
   # Blocking: agent doesn't report ready until startup script exits.
@@ -331,9 +336,13 @@ module "claude-code" {
 # logs. Scoped to what this template's agent actually needs, not the
 # module's full upstream allowlist.
 #
-# jail_type=landjail, not the module's default (nsjail) — nsjail needs
-# user-namespace/CAP_SYS_ADMIN access the "workspace" container below
-# doesn't have (unlike the dind sidecar, it runs with no added privileges).
+# jail_type=nsjail (the module's default) — tried landjail first since it
+# needs no added container privileges, but its network restrictions require
+# Landlock ABI v4 (kernel 6.7+); the EKS-optimized AL2023 AMI's 6.1 kernel
+# only has ABI v2. nsjail self-escalates via sudo/setpriv instead, needing
+# the NET_ADMIN/SYS_ADMIN capabilities granted on the "workspace" container
+# below (confirmed live: it fails with "setpriv: apply capabilities:
+# Operation not permitted" without them).
 module "agent-firewall" {
   source   = "registry.coder.com/coder/agent-firewall/coder"
   version  = "0.0.4"
@@ -354,7 +363,7 @@ module "agent-firewall" {
       - domain=production.cloudflare.docker.com
       - domain=pypi.org
       - domain=files.pythonhosted.org
-    jail_type: landjail
+    jail_type: nsjail
     log_dir: /tmp/agent_firewall_logs
     log_level: warn
     proxy_port: 8087
@@ -462,6 +471,17 @@ resource "kubernetes_pod" "workspace" {
       name    = "workspace"
       image   = "codercom/enterprise-base:ubuntu"
       command = ["/bin/bash", "-c", coder_agent.main.init_script]
+
+      # Agent Firewall's nsjail backend self-escalates via sudo/setpriv to
+      # acquire these, rather than running the container privileged (unlike
+      # the dind sidecar). landjail (no escalation needed) isn't an option
+      # here: its network restrictions need Landlock ABI v4 (kernel 6.7+),
+      # the EKS-optimized AL2023 AMI's 6.1 kernel only has ABI v2.
+      security_context {
+        capabilities {
+          add = ["NET_ADMIN", "SYS_ADMIN"]
+        }
+      }
 
       env {
         name  = "CODER_AGENT_TOKEN"
