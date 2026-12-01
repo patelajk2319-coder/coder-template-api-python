@@ -89,6 +89,9 @@ locals {
   workspace_namespace = "coder-ws-${lower(data.coder_workspace_owner.me.name)}-${lower(data.coder_workspace.me.name)}"
 
   repo_dir = "/home/coder/${basename(trimsuffix(data.coder_parameter.repo_url.value, ".git"))}"
+
+  # Agent Firewall's config needs the bare host, not the full access URL.
+  coder_domain = regex("^https?://([^/:]+)", data.coder_workspace.me.access_url)[0]
 }
 
 # ── Workspace namespace ────────────────────────────────────────────────────────
@@ -305,6 +308,77 @@ module "code_server" {
 
   extensions = ["ms-python.python", "ms-azuretools.vscode-docker"]
   settings   = { "workbench.colorTheme" = "Default Dark Modern" }
+}
+
+# ── AI agent — Claude Code behind Agent Firewall ────────────────────────────────
+# AI Gateway auth: enable_ai_gateway routes Claude Code through coderd's AI
+# Bridge using the workspace owner's own Coder session token — no Anthropic
+# API key is ever issued to the workspace.
+
+module "claude-code" {
+  source   = "registry.coder.com/coder/claude-code/coder"
+  version  = "5.5.2"
+  agent_id = coder_agent.main.id
+  workdir  = local.repo_dir
+
+  install_claude_code = true
+  enable_ai_gateway   = true
+}
+
+# Agent Firewall is default-deny — only domains listed below are reachable
+# from inside the Claude Code process tree; everything else (e.g. an
+# exfiltration attempt) is blocked and shows up as decision=deny in audit
+# logs. Scoped to what this template's agent actually needs, not the
+# module's full upstream allowlist.
+#
+# jail_type=landjail, not the module's default (nsjail) — nsjail needs
+# user-namespace/CAP_SYS_ADMIN access the "workspace" container below
+# doesn't have (unlike the dind sidecar, it runs with no added privileges).
+module "agent-firewall" {
+  source   = "registry.coder.com/coder/agent-firewall/coder"
+  version  = "0.0.4"
+  agent_id = coder_agent.main.id
+
+  agent_firewall_config = <<-YAML
+    allowlist:
+      - domain=${local.coder_domain}
+      - domain=github.com
+      - domain=www.github.com
+      - domain=api.github.com
+      - domain=raw.githubusercontent.com
+      - domain=codeload.github.com
+      - domain=objects.githubusercontent.com
+      - domain=registry-1.docker.io
+      - domain=auth.docker.io
+      - domain=index.docker.io
+      - domain=production.cloudflare.docker.com
+      - domain=pypi.org
+      - domain=files.pythonhosted.org
+    jail_type: landjail
+    log_dir: /tmp/agent_firewall_logs
+    log_level: warn
+    proxy_port: 8087
+  YAML
+}
+
+resource "coder_app" "claude_code" {
+  agent_id     = coder_agent.main.id
+  slug         = "claude-code"
+  display_name = "Claude Code"
+  icon         = "/icon/claude.svg"
+  share        = "owner"
+
+  command = <<-EOT
+    #!/usr/bin/env bash
+    set -e
+    export PATH="$HOME/.local/bin:$PATH"
+    # Module install scripts run async at boot — wait for both before exec.
+    until [ -x "${module.agent-firewall.agent_firewall_wrapper_path}" ] && command -v claude &>/dev/null; do
+      sleep 1
+    done
+    exec tmux new-session -A -s claude-code \
+      '"${module.agent-firewall.agent_firewall_wrapper_path}" --config="${module.agent-firewall.agent_firewall_config_path}" -- claude'
+  EOT
 }
 
 # ── Workspace pod ──────────────────────────────────────────────────────────────
