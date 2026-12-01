@@ -234,6 +234,12 @@ resource "coder_agent" "main" {
       sh -c "$(curl -fsSL https://taskfile.dev/install.sh)" -- -d -b "$HOME/.local/bin" 2>/dev/null
     fi
 
+    # ── tmux (keeps the Claude Code app's session alive across browser
+    # disconnects) — not in codercom/enterprise-base:ubuntu by default.
+    if ! command -v tmux &>/dev/null; then
+      sudo apt-get update -qq && sudo apt-get install -y -qq tmux
+    fi
+
     # ── Clone (or update) repository ───────────────────────────────────────────
     # $HOME is a persistent PVC — on a restart this directory already exists
     # from a previous boot, so pull the latest instead of only cloning once.
@@ -385,6 +391,10 @@ resource "coder_app" "claude_code" {
     until [ -x "${module.agent-firewall.agent_firewall_wrapper_path}" ] && command -v claude &>/dev/null; do
       sleep 1
     done
+    cd "${local.repo_dir}"
+    # The trust/onboarding prompt is pre-accepted for this directory (the
+    # claude-code module's workdir) in ~/.claude.json — launching from
+    # anywhere else (e.g. the tmux session's default $HOME) would hit it.
     exec tmux new-session -A -s claude-code \
       '"${module.agent-firewall.agent_firewall_wrapper_path}" --config="${module.agent-firewall.agent_firewall_config_path}" -- claude'
   EOT
