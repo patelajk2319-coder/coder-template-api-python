@@ -21,13 +21,8 @@ terraform {
   }
 }
 
-# Set via coderd_template's versions[].tf_vars in
-# terraform/templates/register/main.tf, per pushed template version —
-# not a coder_parameter, since this isn't a
-# user-facing choice. Empty means "the default/built-in provisioner" (no
-# node-pool taints exist there to target); non-empty names a labeled,
-# tainted node pool this workspace must schedule onto instead, for template
-# versions routed to an external provisioner whose cluster has one.
+# Set via versions[].tf_vars, not a coder_parameter — not user-facing.
+# Empty means the default provisioner; set names a tainted node pool to schedule onto.
 variable "team_node_pool" {
   type    = string
   default = ""
@@ -38,9 +33,7 @@ variable "team_node_pool" {
 data "coder_workspace" "me" {}
 data "coder_workspace_owner" "me" {}
 
-# Each developer authorizes their own GitHub identity once via the dashboard —
-# no shared PAT baked into the template. Requires CODER_EXTERNAL_AUTH_0_ID=github
-# configured on the control plane.
+# Per-developer GitHub auth, not a shared PAT. Requires CODER_EXTERNAL_AUTH_0_ID=github.
 data "coder_external_auth" "github" {
   id = "github"
 }
@@ -107,8 +100,7 @@ resource "kubernetes_namespace" "workspace" {
 }
 
 # ── Network policy — egress allowlist ─────────────────────────────────────────
-# Docker image pulls from inside the dind sidecar (registry auth + layer
-# blobs) go over 443 same as any other HTTPS traffic — no separate rule needed.
+# dind's registry pulls go over 443 too — no separate rule needed.
 
 resource "kubernetes_network_policy" "workspace_egress" {
   metadata {
@@ -155,10 +147,7 @@ resource "kubernetes_persistent_volume_claim" "home" {
     access_modes       = ["ReadWriteOnce"]
     storage_class_name = "gp3"
     resources {
-      # 10Gi was too tight in practice — real usage has hit 47-50GB on
-      # comparable workspaces. resources_monitoring below gives an early
-      # warning at 90%; this just sets the ceiling that warning has room
-      # under.
+      # 10Gi was too tight in practice — real usage hits 47-50GB.
       requests = { storage = "50Gi" }
     }
   }
@@ -172,9 +161,7 @@ resource "coder_agent" "main" {
   arch = "amd64"
   os   = "linux"
 
-  # Alerts in the Coder dashboard at 90% disk usage — distinct from the
-  # "Disk" metadata block below, which is just a display value with no
-  # threshold. PVC fills are the #1 cause of silent workspace failures.
+  # Alerts at 90% disk usage — PVC fills are the #1 cause of silent workspace failures.
   resources_monitoring {
     volume {
       path      = "/home/coder"
@@ -190,9 +177,7 @@ resource "coder_agent" "main" {
     # Lets api-python's own `task build` print the exact port-forward command —
     # unset when api-python is run standalone outside a Coder workspace.
     CODER_WORKSPACE_NAME = data.coder_workspace.me.name
-    # Same mechanism as the coder-login module — lets the agent-firewall
-    # wrapper's `coder-no-caps` binary authenticate to submit audit logs,
-    # without a separate `coder login` step.
+    # Lets the agent-firewall wrapper authenticate to submit audit logs (same mechanism as coder-login).
     CODER_SESSION_TOKEN = data.coder_workspace_owner.me.session_token
     CODER_URL           = data.coder_workspace.me.access_url
   }
@@ -204,9 +189,7 @@ resource "coder_agent" "main" {
     #!/bin/bash
     set -e
 
-    # Tools install into $HOME/.local/bin on the PVC — first boot installs, restarts skip.
-    # $HOME/.venv/bin takes priority so task run's bare `uvicorn` resolves there,
-    # not the base image's externally-managed system Python.
+    # $HOME/.venv/bin first so task run's bare uvicorn resolves there, not the system Python.
     mkdir -p "$HOME/.local/bin"
     export PATH="$HOME/.venv/bin:$HOME/.local/bin:$PATH"
     grep -qxF 'export PATH="$HOME/.venv/bin:$HOME/.local/bin:$PATH"' "$HOME/.bashrc" || \
@@ -234,15 +217,13 @@ resource "coder_agent" "main" {
       sh -c "$(curl -fsSL https://taskfile.dev/install.sh)" -- -d -b "$HOME/.local/bin" 2>/dev/null
     fi
 
-    # ── tmux (keeps the Claude Code app's session alive across browser
-    # disconnects) — not in codercom/enterprise-base:ubuntu by default.
+    # tmux keeps the Claude Code session alive across browser disconnects — not in the base image.
     if ! command -v tmux &>/dev/null; then
       sudo apt-get update -qq && sudo apt-get install -y -qq tmux
     fi
 
     # ── Clone (or update) repository ───────────────────────────────────────────
-    # $HOME is a persistent PVC — on a restart this directory already exists
-    # from a previous boot, so pull the latest instead of only cloning once.
+    # $HOME is a persistent PVC — pull instead of clone on restart.
     REPO_DIR="${local.repo_dir}"
     if [[ ! -d "$REPO_DIR" ]]; then
       git clone --depth=1 "${data.coder_parameter.repo_url.value}" "$REPO_DIR"
@@ -251,10 +232,8 @@ resource "coder_agent" "main" {
         || echo "[warn] $REPO_DIR has local changes — skipped pulling latest"
     fi
 
-    # ── Python venv — mirrors a developer's own laptop setup, so task run's
-    # bare `uvicorn --reload` works the same as it would outside a workspace.
-    # $HOME is a persistent PVC — venv survives restarts, only created once;
-    # pip install re-runs every boot (cheap no-op) to pick up requirements.txt changes.
+    # ── Python venv ────────────────────────────────────────────────────────────
+    # Persistent on the PVC, created once — pip install re-runs each boot to pick up changes.
     [[ -d "$HOME/.venv" ]] || python3 -m venv "$HOME/.venv"
     "$HOME/.venv/bin/pip" install --quiet -r "$REPO_DIR/requirements.txt"
 
@@ -294,10 +273,7 @@ resource "coder_agent" "main" {
 }
 
 # ── Developer-facing access note ────────────────────────────────────────────────
-# Shown directly on the workspace page in the dashboard. Developers should
-# never need this repo, its .env, or admin credentials just to reach their own
-# workspace's API from a local tool — `coder port-forward` works for any
-# authenticated Coder user against workspaces they own.
+# Shown on the workspace page — any authenticated user can port-forward their own workspace, no admin creds needed.
 
 resource "coder_metadata" "api_access" {
   count       = data.coder_workspace.me.start_count
@@ -322,22 +298,9 @@ module "code_server" {
 }
 
 # ── AI agent — Claude Code behind Agent Firewall ────────────────────────────────
-# AI Gateway auth: enable_ai_gateway routes Claude Code through coderd's AI
-# Bridge using the workspace owner's own Coder session token — no Anthropic
-# API key is ever issued to the workspace.
-#
-# allowedProviders=["customEndpoint"] (written into managed-settings.json,
-# Claude Code's own highest-precedence, user-unoverridable config — not a
-# network control) is the actual fix for /login: Agent Firewall only wraps
-# this app's own launch command, so a plain terminal (coder ssh, code-server)
-# has full network access to console.anthropic.com/claude.ai regardless —
-# confirmed live. allowedProviders makes Claude Code itself refuse to
-# authenticate via claude.ai/Console OAuth even when the network path is
-# open, while every other kind of traffic (pip, git, docker, ...) stays
-# completely unaffected. authentication_config="managed_settings" is
-# required alongside it: the docs require the gateway's ANTHROPIC_BASE_URL
-# to be pinned in the *same* managed-settings env block, not left as a
-# plain shell env var, for "customEndpoint" to count as satisfied.
+# enable_ai_gateway authenticates via the owner's Coder session token — no API key issued.
+# allowedProviders=["customEndpoint"] (managed-settings.json) blocks /login from being
+# usable, since Agent Firewall below only wraps this app's own command, not other terminals.
 module "claude-code" {
   source   = "registry.coder.com/coder/claude-code/coder"
   version  = "5.5.2"
@@ -352,19 +315,9 @@ module "claude-code" {
   }
 }
 
-# Agent Firewall is default-deny — only domains listed below are reachable
-# from inside the Claude Code process tree; everything else (e.g. an
-# exfiltration attempt) is blocked and shows up as decision=deny in audit
-# logs. Scoped to what this template's agent actually needs, not the
-# module's full upstream allowlist.
-#
-# jail_type=nsjail (the module's default) — tried landjail first since it
-# needs no added container privileges, but its network restrictions require
-# Landlock ABI v4 (kernel 6.7+); the EKS-optimized AL2023 AMI's 6.1 kernel
-# only has ABI v2. nsjail self-escalates via sudo/setpriv instead, needing
-# the NET_ADMIN/SYS_ADMIN capabilities granted on the "workspace" container
-# below (confirmed live: it fails with "setpriv: apply capabilities:
-# Operation not permitted" without them).
+# Default-deny — anything not listed below (e.g. an exfil attempt) is blocked and
+# logged as decision=deny. jail_type=nsjail: landjail needs Landlock ABI v4 (kernel
+# 6.7+), unavailable on this AMI's 6.1 kernel.
 module "agent-firewall" {
   source   = "registry.coder.com/coder/agent-firewall/coder"
   version  = "0.0.4"
@@ -408,27 +361,20 @@ resource "coder_app" "claude_code" {
       sleep 1
     done
     cd "${local.repo_dir}"
-    # The trust/onboarding prompt is pre-accepted for this directory (the
-    # claude-code module's workdir) in ~/.claude.json — launching from
-    # anywhere else (e.g. the tmux session's default $HOME) would hit it.
+    # The trust prompt is pre-accepted for this dir, not $HOME.
     exec tmux new-session -A -s claude-code \
       '"${module.agent-firewall.agent_firewall_wrapper_path}" --config="${module.agent-firewall.agent_firewall_config_path}" -- claude'
   EOT
 }
 
 # ── Workspace pod ──────────────────────────────────────────────────────────────
-# The build itself no longer waits through node scale-up/image pull (see
-# target_state below) — but Coder's dashboard still can't stream logs until
-# the agent inside this pod actually starts, so a cold node still shows as
-# "running, agent not connected" with no progress for a bit. Restarting
-# during that gap does not speed anything up; it cancels the in-flight build.
+# target_state below skips the node-scale-up/image-pull wait, but the dashboard still
+# can't show logs until the agent connects — don't restart during that gap, it cancels the build.
 
 resource "kubernetes_pod" "workspace" {
   count = data.coder_workspace.me.start_count
 
-  # Default target_state=["Running"] blocks the build through node scale-up
-  # and image pull with zero log output. "Pending" covers both — returning
-  # there instead skips the wait without giving up direct-delete semantics.
+  # "Pending" skips the node-scale-up/image-pull wait that default "Running" blocks on.
   target_state = ["Pending", "Running"]
 
   metadata {
@@ -452,9 +398,7 @@ resource "kubernetes_pod" "workspace" {
       fs_group        = 1000
     }
 
-    # Only set when routed to a cluster with a tainted workspaces node pool
-    # — see var.team_node_pool. Left unset, the pod schedules anywhere the
-    # default/built-in provisioner's cluster allows, same as before.
+    # Only set when routed to a cluster with a tainted workspaces pool.
     node_selector = var.team_node_pool != "" ? {
       "coder.com/node-pool" = var.team_node_pool
     } : null
@@ -469,9 +413,7 @@ resource "kubernetes_pod" "workspace" {
       }
     }
 
-    # Each workspace is its own standalone pod, not a Deployment replica —
-    # this spreads *different* workspaces' pods across nodes in the pool,
-    # so one node loss doesn't take out many developers' workspaces at once.
+    # Spreads different workspaces' pods across nodes, so one node loss doesn't take out many at once.
     affinity {
       pod_anti_affinity {
         preferred_during_scheduling_ignored_during_execution {
@@ -498,11 +440,7 @@ resource "kubernetes_pod" "workspace" {
       image   = "codercom/enterprise-base:ubuntu"
       command = ["/bin/bash", "-c", coder_agent.main.init_script]
 
-      # Agent Firewall's nsjail backend self-escalates via sudo/setpriv to
-      # acquire these, rather than running the container privileged (unlike
-      # the dind sidecar). landjail (no escalation needed) isn't an option
-      # here: its network restrictions need Landlock ABI v4 (kernel 6.7+),
-      # the EKS-optimized AL2023 AMI's 6.1 kernel only has ABI v2.
+      # nsjail self-escalates via sudo/setpriv using these — not full privileged like dind.
       security_context {
         capabilities {
           add = ["NET_ADMIN", "SYS_ADMIN"]
@@ -531,10 +469,7 @@ resource "kubernetes_pod" "workspace" {
       }
     }
 
-    # Docker-in-Docker sidecar — privileged, root, shares the pod network
-    # namespace so the workspace container reaches it over localhost:2375.
-    # Scoped to this one pod, still bound by the namespace's egress
-    # NetworkPolicy above.
+    # Docker-in-Docker sidecar — privileged, shares the pod network namespace, reachable at localhost:2375.
     container {
       name  = "dind"
       image = "docker:27-dind"
@@ -576,8 +511,7 @@ resource "kubernetes_pod" "workspace" {
       }
     }
 
-    # Not persisted across restarts — dind's storage is rebuilt via `docker build`
-    # in the startup script, so there's no need to burn a PVC on it.
+    # Not persisted — dind's storage rebuilds via docker build on restart.
     volume {
       name = "docker-lib"
       empty_dir {}
