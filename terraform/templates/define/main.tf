@@ -224,8 +224,12 @@ resource "coder_agent" "main" {
 
     # ── Clone (or update) repository ───────────────────────────────────────────
     # $HOME is a persistent PVC — pull instead of clone on restart.
+    # Check for .git, not just the dir — claude-code's install script
+    # pre-creates an empty workdir to pre-accept its trust prompt, and can
+    # win the race against this script.
     REPO_DIR="${local.repo_dir}"
-    if [[ ! -d "$REPO_DIR" ]]; then
+    if [[ ! -d "$REPO_DIR/.git" ]]; then
+      rm -rf "$REPO_DIR"
       git clone --depth=1 "${data.coder_parameter.repo_url.value}" "$REPO_DIR"
     else
       git -C "$REPO_DIR" pull --ff-only \
