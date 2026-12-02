@@ -325,15 +325,31 @@ module "code_server" {
 # AI Gateway auth: enable_ai_gateway routes Claude Code through coderd's AI
 # Bridge using the workspace owner's own Coder session token — no Anthropic
 # API key is ever issued to the workspace.
-
+#
+# allowedProviders=["customEndpoint"] (written into managed-settings.json,
+# Claude Code's own highest-precedence, user-unoverridable config — not a
+# network control) is the actual fix for /login: Agent Firewall only wraps
+# this app's own launch command, so a plain terminal (coder ssh, code-server)
+# has full network access to console.anthropic.com/claude.ai regardless —
+# confirmed live. allowedProviders makes Claude Code itself refuse to
+# authenticate via claude.ai/Console OAuth even when the network path is
+# open, while every other kind of traffic (pip, git, docker, ...) stays
+# completely unaffected. authentication_config="managed_settings" is
+# required alongside it: the docs require the gateway's ANTHROPIC_BASE_URL
+# to be pinned in the *same* managed-settings env block, not left as a
+# plain shell env var, for "customEndpoint" to count as satisfied.
 module "claude-code" {
   source   = "registry.coder.com/coder/claude-code/coder"
   version  = "5.5.2"
   agent_id = coder_agent.main.id
   workdir  = local.repo_dir
 
-  install_claude_code = true
-  enable_ai_gateway   = true
+  install_claude_code   = true
+  enable_ai_gateway     = true
+  authentication_config = "managed_settings"
+  managed_settings = {
+    allowedProviders = ["customEndpoint"]
+  }
 }
 
 # Agent Firewall is default-deny — only domains listed below are reachable
