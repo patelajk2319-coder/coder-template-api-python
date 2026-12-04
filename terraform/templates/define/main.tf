@@ -303,8 +303,14 @@ module "code_server" {
 
 # ── AI agent — Claude Code behind Agent Firewall ────────────────────────────────
 # enable_ai_gateway authenticates via the owner's Coder session token — no API key issued.
-# allowedProviders=["customEndpoint"] (managed-settings.json) blocks /login from being
-# usable, since Agent Firewall below only wraps this app's own command, not other terminals.
+# allowedProviders doesn't stop /login from completing — confirmed live, a personal
+# account can still sign in and gets stuck retrying (Agent Firewall blocks the
+# resulting traffic, but the session is unusable until `claude auth logout`).
+# forceLoginOrgUUID looked like a fix but isn't: it's an Anthropic Enterprise Admin
+# Console control and conflicts with a bearer-token env-based customEndpoint setup —
+# confirmed live, it refuses the normal session outright ("cannot be checked against
+# that policy"). No config-level fix exists; Agent Firewall blocking the resulting
+# traffic is the real backstop here.
 module "claude-code" {
   source   = "registry.coder.com/coder/claude-code/coder"
   version  = "5.5.2"
