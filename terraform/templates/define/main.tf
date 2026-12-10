@@ -640,7 +640,13 @@ module "code_server" {
   agent_id = coder_agent.main.id
   folder   = local.repo_dir
 
-  extensions = ["ms-python.python", "ms-azuretools.vscode-docker"]
+  # No pre-installed extensions — open-vsx.org has been returning 403 to
+  # this cluster's NAT gateway IP (confirmed live: the request reaches
+  # open-vsx.org through Squid correctly, it's open-vsx.org itself
+  # rejecting the IP), a pre-existing issue unrelated to this migration
+  # that a failed extension install turns fatal for code-server's whole
+  # install script. Users can install extensions manually if needed.
+  extensions = []
   settings   = { "workbench.colorTheme" = "Default Dark Modern" }
 }
 
@@ -657,10 +663,19 @@ module "claude-code" {
   agent_id = coder_agent.main.id
   workdir  = local.repo_dir
 
-  install_claude_code   = true
-  enable_ai_gateway     = true
-  authentication_config = "managed_settings"
-  managed_settings = {
+  install_claude_code = true
+  enable_ai_gateway   = true
+  # "managed_settings" always writes the gateway token to
+  # /etc/claude-code/managed-settings.d via an unconditional `sudo` whenever
+  # the AI Gateway is enabled — not just when allowedProviders is set — and
+  # sudo always fails under gVisor's nosuid mount (same issue as our own
+  # tmux install), leaving the agent stuck in start_error. Fall back to
+  # "environment" (the module's own default) under gvisor instead: the
+  # token lands in the workspace env, readable by its own owner either way,
+  # and the NetworkPolicy + Squid proxy above remains the real backstop
+  # against a personal-account login, same as the managed_settings path.
+  authentication_config = data.coder_parameter.runtime.value == "gvisor" ? "environment" : "managed_settings"
+  managed_settings = data.coder_parameter.runtime.value == "gvisor" ? null : {
     allowedProviders = ["customEndpoint"]
   }
 }
