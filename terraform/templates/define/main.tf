@@ -8,10 +8,8 @@ terraform {
   required_providers {
     coder = {
       source = "coder/coder"
-      # Exact, not ~> — Coder's provisioner runs init -upgrade on every
-      # build, so a floating constraint re-touches the lock file (and
-      # prints "made changes to provider dependency selections") on every
-      # new matching release. Bump deliberately when you want a newer one.
+      # Exact, not ~> — provisioner runs init -upgrade every build, so a
+      # floating constraint re-touches the lock file on every new release.
       version = "2.20.0"
     }
     kubernetes = {
@@ -28,10 +26,8 @@ variable "team_node_pool" {
   default = ""
 }
 
-# coder-demo-eks's platform VPC CIDR (terraform/core-infra's var.vpc_cidr) —
-# passed by convention, not a cross-state lookup, per this repo's
-# independence from that one. Peered to the team cluster, so this is where
-# the Coder control plane (and its NLB) actually lives.
+# coder-demo-eks's platform VPC CIDR, where the Coder control plane lives.
+# Passed by convention, not a cross-state lookup (repos stay independent).
 variable "coder_egress_cidr" {
   type    = string
   default = "10.0.0.0/16"
@@ -110,18 +106,17 @@ locals {
 
   repo_dir = "/home/coder/${basename(trimsuffix(data.coder_parameter.repo_url.value, ".git"))}"
 
-  # The Coder control plane (including the AI Gateway, which is the same
-  # host) rides a direct NetworkPolicy rule to coder_egress_cidr, not
-  # through Squid — excluded here so clients don't try routing it through
-  # Squid anyway, which would reject it as an RFC1918 destination.
+  # The Coder control plane (AI Gateway included) rides a direct
+  # NetworkPolicy rule to coder_egress_cidr, not through Squid, which
+  # would reject it as an RFC1918 destination.
   coder_host = regex("^https?://([^/:]+)", data.coder_workspace.me.access_url)[0]
   coder_port = try(
     tonumber(regex("^https?://[^/:]+:([0-9]+)", data.coder_workspace.me.access_url)[0]),
     startswith(lower(data.coder_workspace.me.access_url), "https://") ? 443 : 80,
   )
 
-  # Everything else a workspace legitimately reaches, filtered by Squid on
-  # hostname. Same list the agent-firewall module's allowlist used.
+  # Everything else a workspace legitimately reaches, filtered by Squid
+  # on hostname.
   squid_allowed_domains = [
     "github.com",
     "www.github.com",
@@ -129,31 +124,27 @@ locals {
     "raw.githubusercontent.com",
     "codeload.github.com",
     "objects.githubusercontent.com",
-    # Release *asset* downloads (what go-task's/code-server's own installers
-    # fetch) redirect here specifically — a different CDN host than the
-    # objects.githubusercontent.com above. Confirmed live via curl -L.
+    # go-task/code-server installers redirect release downloads here.
     "release-assets.githubusercontent.com",
     "registry-1.docker.io",
     "auth.docker.io",
     "index.docker.io",
     "production.cloudflare.docker.com",
-    # Docker Hub also serves blobs from this CloudFront host, not just the
-    # Cloudflare one above — confirmed live, a docker build failed on it.
+    # Docker Hub's other CDN host, distinct from the Cloudflare one above.
     "production.cloudfront.docker.com",
     "pypi.org",
     "files.pythonhosted.org",
-    # Agent Firewall never wrapped startup_script or the claude-code module's
-    # own install script (only the one process it was explicitly invoked on)
-    # — their curl calls had unrestricted access before. Now that the whole
-    # Pod is network-contained, they need to be allowed explicitly.
     "taskfile.dev",
     "download.docker.com",
     "claude.ai",
     "downloads.claude.ai",
-    # code-server's own install script and extension marketplace — same
-    # reasoning, Agent Firewall never wrapped this either.
+    # code-server's own install script and extension marketplace.
     "code-server.dev",
     "open-vsx.org",
+    # apt, for the tmux install below.
+    "archive.ubuntu.com",
+    "security.ubuntu.com",
+    "ppa.launchpadcontent.net",
   ]
 
   # Relay-only (TLS tunneled, never terminated — no CA cert to install
@@ -209,16 +200,12 @@ resource "kubernetes_namespace" "workspace" {
   }
 }
 
-# ── Network isolation — Squid proxy + NetworkPolicy, replacing Agent Firewall ──
-# Agent Firewall only ever wrapped the one process it was invoked on; a
-# plain terminal in the same workspace was never covered. This covers every
-# process in the Pod instead. Modeled on Coder's own reference template:
-# github.com/coder/registry/tree/main/registry/coder-labs/templates/kubernetes-sandboxed
+# ── Network isolation — Squid proxy + NetworkPolicy ─────────────────────────────
+# Modeled on github.com/coder/registry/tree/main/registry/coder-labs/templates/kubernetes-sandboxed
 
 # The workspace Pod: egress only to the Coder control plane (direct — this
-# also covers the AI Gateway, same host) and to the Squid Pod on 3128.
-# Nothing else — this is what makes Squid non-bypassable, since nothing
-# that ignores the HTTP_PROXY env vars has anywhere else to send traffic.
+# also covers the AI Gateway) and to the Squid Pod on 3128. Nothing else,
+# so nothing has anywhere else to send traffic.
 resource "kubernetes_network_policy_v1" "workspace_egress" {
   metadata {
     name      = "workspace-egress"
@@ -407,12 +394,9 @@ resource "kubernetes_pod_v1" "proxy" {
       image             = "ubuntu/squid:7.2-26.04"
       image_pull_policy = "IfNotPresent"
 
-      # No read_only_root_filesystem — this image's entrypoint is Canonical's
-      # Pebble (a rock), which bakes its own service-plan files under
-      # /var/lib/pebble/default. A read-only root (or a volume mounted over
-      # that path to work around it) breaks Pebble's own startup — confirmed
-      # live, twice, with two different failures. Non-root and dropped
-      # capabilities are still real hardening without fighting the image.
+      # No read_only_root_filesystem — breaks Pebble's own startup, this
+      # image's entrypoint, which writes service-plan files under
+      # /var/lib/pebble/default.
       security_context {
         allow_privilege_escalation = false
         capabilities {
@@ -501,28 +485,15 @@ resource "coder_agent" "main" {
     set -e
 
     # ── Wait for the workspace NetworkPolicy to actually be enforced ──────────
-    # VPC CNI can apply a new Pod's NetworkPolicy up to ~30s late. Block the
-    # real network use below (git clone, pip install, docker build) until a
-    # direct, unproxied call to an arbitrary external address actually
-    # fails, so nothing can slip out through that window. Probes a plain
-    # external IP, not the Kubernetes API server — confirmed live that EKS's
-    # control-plane endpoint is reachable regardless of this NetworkPolicy,
-    # so it's not a valid signal for whether *this* policy is enforced yet.
-    # Adapted from Coder's own reference template's start-agent.sh; simplified
-    # to a one-time gate since this script runs once, not continuously.
+    # VPC CNI can apply it up to ~30s late. Probe an external IP, not the
+    # EKS API server, which stays reachable regardless of this policy.
     for i in $(seq 1 240); do
-      # Check curl's own exit code, not an -w http-code output — a
-      # refused/timed-out connection prints a literal zero code, not an
-      # empty string.
       curl -sk -o /dev/null --noproxy '*' --connect-timeout 0.3 -m 1 https://1.1.1.1/ 2>/dev/null || break
       sleep 0.25
     done
 
-    # Squid's own TCP port can accept connections (passing its readiness
-    # probe) slightly before it can actually proxy a request — confirmed
-    # live, a real CONNECT through it failed right after the above loop
-    # exited. Wait for an actual proxied request to succeed before trusting
-    # the proxy path for the real work below.
+    # Squid's readiness probe can pass before it can actually proxy a
+    # request — wait for a real proxied request to succeed too.
     for i in $(seq 1 120); do
       curl -sk -o /dev/null -m 3 https://github.com/ 2>/dev/null && break
       sleep 0.25
@@ -556,20 +527,19 @@ resource "coder_agent" "main" {
       sh -c "$(curl -fsSL https://taskfile.dev/install.sh)" -- -d -b "$HOME/.local/bin" 2>/dev/null
     fi
 
-    # tmux keeps the Claude Code session alive across browser disconnects — not in the base image.
-    # gVisor's sandboxed filesystem mounts nosuid, so sudo (setuid root) can
-    # fail here — confirmed live. Non-fatal: the rest of the workspace is
-    # more important than this one convenience.
+    # tmux keeps Claude Code alive across browser disconnects. Non-fatal —
+    # gVisor's nosuid mount can break sudo here. Squid is CONNECT/HTTPS-only,
+    # so apt's default http:// mirrors need rewriting to https:// first.
     if ! command -v tmux &>/dev/null; then
-      sudo apt-get update -qq && sudo apt-get install -y -qq tmux \
+      sudo sed -i 's|http://archive.ubuntu.com|https://archive.ubuntu.com|; s|http://security.ubuntu.com|https://security.ubuntu.com|' /etc/apt/sources.list.d/ubuntu.sources 2>/dev/null || true
+      sudo env "http_proxy=$http_proxy" "https_proxy=$https_proxy" apt-get update -qq \
+        && sudo env "http_proxy=$http_proxy" "https_proxy=$https_proxy" apt-get install -y -qq tmux \
         || echo "[warn] tmux install failed — Claude Code may not survive a browser disconnect"
     fi
 
     # ── Clone (or update) repository ───────────────────────────────────────────
-    # $HOME is a persistent PVC — pull instead of clone on restart.
-    # Check for .git, not just the dir — claude-code's install script
-    # pre-creates an empty workdir to pre-accept its trust prompt, and can
-    # win the race against this script.
+    # Check for .git, not just the dir — claude-code's install script can
+    # pre-create an empty workdir first and win the race.
     REPO_DIR="${local.repo_dir}"
     if [[ ! -d "$REPO_DIR/.git" ]]; then
       rm -rf "$REPO_DIR"
@@ -640,23 +610,16 @@ module "code_server" {
   agent_id = coder_agent.main.id
   folder   = local.repo_dir
 
-  # No pre-installed extensions — open-vsx.org has been returning 403 to
-  # this cluster's NAT gateway IP (confirmed live: the request reaches
-  # open-vsx.org through Squid correctly, it's open-vsx.org itself
-  # rejecting the IP), a pre-existing issue unrelated to this migration
-  # that a failed extension install turns fatal for code-server's whole
-  # install script. Users can install extensions manually if needed.
+  # No pre-installed extensions — open-vsx.org has been blocking this
+  # cluster's NAT gateway IP, which turns fatal for the whole install
+  # script. Install manually if needed.
   extensions = []
   settings   = { "workbench.colorTheme" = "Default Dark Modern" }
 }
 
 # ── AI agent — Claude Code ───────────────────────────────────────────────────────
-# enable_ai_gateway authenticates via the owner's Coder session token — no API key
-# issued. Containment is now the Pod-wide NetworkPolicy + Squid proxy above, not a
-# per-process wrapper — covers a plain terminal too, which Agent Firewall never did.
-# allowedProviders doesn't stop /login from completing — confirmed live, a personal
-# account can still sign in and gets stuck retrying until `claude auth logout`; the
-# NetworkPolicy blocking the resulting traffic is the real backstop.
+# No API key issued — session token auth. The NetworkPolicy above, not
+# allowedProviders, is the real backstop against a personal-account login.
 module "claude-code" {
   source   = "registry.coder.com/coder/claude-code/coder"
   version  = "5.5.2"
@@ -665,15 +628,9 @@ module "claude-code" {
 
   install_claude_code = true
   enable_ai_gateway   = true
-  # "managed_settings" always writes the gateway token to
-  # /etc/claude-code/managed-settings.d via an unconditional `sudo` whenever
-  # the AI Gateway is enabled — not just when allowedProviders is set — and
-  # sudo always fails under gVisor's nosuid mount (same issue as our own
-  # tmux install), leaving the agent stuck in start_error. Fall back to
-  # "environment" (the module's own default) under gvisor instead: the
-  # token lands in the workspace env, readable by its own owner either way,
-  # and the NetworkPolicy + Squid proxy above remains the real backstop
-  # against a personal-account login, same as the managed_settings path.
+  # "managed_settings" writes the gateway token via sudo, which fails
+  # under gVisor's nosuid mount. Fall back to "environment" under gvisor —
+  # the NetworkPolicy above is the real backstop either way.
   authentication_config = data.coder_parameter.runtime.value == "gvisor" ? "environment" : "managed_settings"
   managed_settings = data.coder_parameter.runtime.value == "gvisor" ? null : {
     allowedProviders = ["customEndpoint"]
@@ -695,8 +652,10 @@ resource "coder_app" "claude_code" {
       sleep 1
     done
     cd "${local.repo_dir}"
-    # The trust prompt is pre-accepted for this dir, not $HOME.
-    exec tmux new-session -A -s claude-code claude
+    # The trust prompt is pre-accepted for this dir, not $HOME. Falls back
+    # to a plain exec if tmux isn't installed.
+    command -v tmux &>/dev/null && exec tmux new-session -A -s claude-code claude
+    exec claude
   EOT
 }
 

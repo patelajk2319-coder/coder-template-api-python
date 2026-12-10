@@ -1,8 +1,6 @@
 #!/usr/bin/env bash
-# Registers the already-defined template (terraform/templates/define)
-# with the Coder control plane via terraform/templates/register (the
-# coderd Terraform provider) — this script defines no workspace resources
-# itself, it just pushes a new version of an existing template directory.
+# Pushes a new version of terraform/templates/define to the Coder
+# control plane via terraform/templates/register.
 
 set -euo pipefail
 

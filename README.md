@@ -16,11 +16,19 @@ brew install terraform coder go-task shellcheck
 ```bash
 git clone https://github.com/patelajk2319-coder/coder-template-api-python.git
 cd coder-template-api-python
-cp .env.example .env    # fill in values — each one is commented
-task up                 # validate, then push the template
-task workspace           # provision a workspace (first time needs GitHub auth in browser)
-task logs                 # tail startup logs
+cp .env.example .env   # fill in values — each one is commented
+task up                # validate, then push the template
+task workspace          # provision a workspace (first time needs GitHub auth in browser)
+task logs                # tail startup logs
 ```
+
+## Network Isolation
+
+Each workspace Pod can only reach the Coder control plane directly and
+everything else through a per-workspace Squid proxy (allowlisted domains
+only), enforced by a NetworkPolicy. A `gvisor` kernel-isolation option
+exists but isn't viable here — dockerd can't start under gVisor's
+sandboxed kernel (no netfilter/iptables support).
 
 ## Local API Access
 

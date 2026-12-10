@@ -1,8 +1,6 @@
 #!/usr/bin/env bash
-# Provision a developer workspace from the api-python-workspace template.
-# The workspace is pre-configured with the IDE, tooling, Docker-in-Docker
-# sidecar, and repo — zero setup for the developer.
-# Requires: a reachable, initialised Coder control plane — see README Prerequisites.
+# Provisions a developer workspace from the api-python-workspace template.
+# Requires a reachable, initialised Coder control plane — see README.
 
 set -euo pipefail
 
