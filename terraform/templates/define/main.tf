@@ -28,6 +28,15 @@ variable "team_node_pool" {
   default = ""
 }
 
+# coder-demo-eks's platform VPC CIDR (terraform/core-infra's var.vpc_cidr) —
+# passed by convention, not a cross-state lookup, per this repo's
+# independence from that one. Peered to the team cluster, so this is where
+# the Coder control plane (and its NLB) actually lives.
+variable "coder_egress_cidr" {
+  type    = string
+  default = "10.0.0.0/16"
+}
+
 # ── Workspace parameters ───────────────────────────────────────────────────────
 
 data "coder_workspace" "me" {}
@@ -45,6 +54,24 @@ data "coder_parameter" "repo_url" {
   default      = "https://github.com/patelajk2319-coder/api-python"
   type         = "string"
   mutable      = true
+}
+
+data "coder_parameter" "runtime" {
+  name         = "runtime"
+  display_name = "Kernel isolation"
+  description  = "The RuntimeClass of the workspace Pod. Needs gVisor installed on the cluster's workspaces node pool."
+  default      = "none"
+  type         = "string"
+  mutable      = false
+
+  option {
+    name  = "None (fastest, shares the node kernel)"
+    value = "none"
+  }
+  option {
+    name  = "gVisor"
+    value = "gvisor"
+  }
 }
 
 data "coder_parameter" "instance_size" {
@@ -83,8 +110,80 @@ locals {
 
   repo_dir = "/home/coder/${basename(trimsuffix(data.coder_parameter.repo_url.value, ".git"))}"
 
-  # Agent Firewall's config needs the bare host, not the full access URL.
-  coder_domain = regex("^https?://([^/:]+)", data.coder_workspace.me.access_url)[0]
+  # The Coder control plane (including the AI Gateway, which is the same
+  # host) rides a direct NetworkPolicy rule to coder_egress_cidr, not
+  # through Squid — excluded here so clients don't try routing it through
+  # Squid anyway, which would reject it as an RFC1918 destination.
+  coder_host = regex("^https?://([^/:]+)", data.coder_workspace.me.access_url)[0]
+  coder_port = try(
+    tonumber(regex("^https?://[^/:]+:([0-9]+)", data.coder_workspace.me.access_url)[0]),
+    startswith(lower(data.coder_workspace.me.access_url), "https://") ? 443 : 80,
+  )
+
+  # Everything else a workspace legitimately reaches, filtered by Squid on
+  # hostname. Same list the agent-firewall module's allowlist used.
+  squid_allowed_domains = [
+    "github.com",
+    "www.github.com",
+    "api.github.com",
+    "raw.githubusercontent.com",
+    "codeload.github.com",
+    "objects.githubusercontent.com",
+    "registry-1.docker.io",
+    "auth.docker.io",
+    "index.docker.io",
+    "production.cloudflare.docker.com",
+    "pypi.org",
+    "files.pythonhosted.org",
+    # Agent Firewall never wrapped startup_script or the claude-code module's
+    # own install script (only the one process it was explicitly invoked on)
+    # — their curl calls had unrestricted access before. Now that the whole
+    # Pod is network-contained, they need to be allowed explicitly.
+    "taskfile.dev",
+    "download.docker.com",
+    "claude.ai",
+    "downloads.claude.ai",
+  ]
+
+  # Relay-only (TLS tunneled, never terminated — no CA cert to install
+  # anywhere) and HTTPS-only — none of the allowed domains need plain HTTP.
+  squid_conf = <<-EOT
+    http_port 3128
+    dns_nameservers 8.8.8.8 1.1.1.1
+
+    acl allowed dstdomain -n ${join(" ", local.squid_allowed_domains)}
+    acl private_dst dst 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.0.0.0/24 192.168.0.0/16 198.18.0.0/15 224.0.0.0/3 ::/128 ::1 fc00::/7 fe80::/10
+
+    acl CONNECT method CONNECT
+    acl tls_port port 443
+    acl ip6_literal dstdom_regex -n :
+    http_access deny manager
+    http_access deny ip6_literal
+    http_access deny CONNECT !tls_port
+    http_access deny !CONNECT
+    http_access allow allowed !private_dst
+    http_access deny all
+
+    cache deny all
+    pid_filename none
+    cache_log stdio:/dev/stderr
+    access_log stdio:/dev/stdout
+    logfile_rotate 0
+  EOT
+
+  proxy_labels = { "app" = "coder-workspace-proxy" }
+
+  # By ClusterIP, not DNS name — simpler than relying on in-cluster DNS
+  # resolving before the workspace's own first network call.
+  proxy_url = "http://${kubernetes_service_v1.proxy.spec[0].cluster_ip}:3128"
+  proxy_env = {
+    HTTP_PROXY  = local.proxy_url
+    HTTPS_PROXY = local.proxy_url
+    http_proxy  = local.proxy_url
+    https_proxy = local.proxy_url
+    NO_PROXY    = local.coder_host
+    no_proxy    = local.coder_host
+  }
 }
 
 # ── Workspace namespace ────────────────────────────────────────────────────────
@@ -99,10 +198,17 @@ resource "kubernetes_namespace" "workspace" {
   }
 }
 
-# ── Network policy — egress allowlist ─────────────────────────────────────────
-# dind's registry pulls go over 443 too — no separate rule needed.
+# ── Network isolation — Squid proxy + NetworkPolicy, replacing Agent Firewall ──
+# Agent Firewall only ever wrapped the one process it was invoked on; a
+# plain terminal in the same workspace was never covered. This covers every
+# process in the Pod instead. Modeled on Coder's own reference template:
+# github.com/coder/registry/tree/main/registry/coder-labs/templates/kubernetes-sandboxed
 
-resource "kubernetes_network_policy" "workspace_egress" {
+# The workspace Pod: egress only to the Coder control plane (direct — this
+# also covers the AI Gateway, same host) and to the Squid Pod on 3128.
+# Nothing else — this is what makes Squid non-bypassable, since nothing
+# that ignores the HTTP_PROXY env vars has anywhere else to send traffic.
+resource "kubernetes_network_policy_v1" "workspace_egress" {
   metadata {
     name      = "workspace-egress"
     namespace = kubernetes_namespace.workspace.metadata[0].name
@@ -113,23 +219,197 @@ resource "kubernetes_network_policy" "workspace_egress" {
     policy_types = ["Egress"]
 
     egress {
+      to {
+        ip_block {
+          cidr = var.coder_egress_cidr
+        }
+      }
+      ports {
+        protocol = "TCP"
+        port     = tostring(local.coder_port)
+      }
+    }
+
+    egress {
+      to {
+        pod_selector {
+          match_labels = local.proxy_labels
+        }
+      }
+      ports {
+        protocol = "TCP"
+        port     = "3128"
+      }
+    }
+
+    # DNS allowed broadly, same as before this migration — a successful
+    # lookup still can't reach anywhere this policy doesn't allow, so this
+    # doesn't weaken the actual containment, only resolves names.
+    egress {
       ports {
         port     = "53"
         protocol = "UDP"
       }
-    }
-
-    egress {
       ports {
-        port     = "443"
+        port     = "53"
         protocol = "TCP"
+      }
+    }
+  }
+}
+
+# The Squid Pod: ingress only from this workspace, egress only to public
+# addresses on 443 plus DNS. Squid also refuses private/link-local
+# addresses itself (the squid_conf's private_dst ACL).
+resource "kubernetes_network_policy_v1" "proxy_egress" {
+  metadata {
+    name      = "proxy-egress"
+    namespace = kubernetes_namespace.workspace.metadata[0].name
+  }
+
+  spec {
+    pod_selector {
+      match_labels = local.proxy_labels
+    }
+    policy_types = ["Ingress", "Egress"]
+
+    ingress {
+      from {
+        pod_selector {
+          match_labels = { app = "coder-workspace" }
+        }
+      }
+      ports {
+        protocol = "TCP"
+        port     = "3128"
       }
     }
 
     egress {
+      to {
+        ip_block {
+          cidr = "0.0.0.0/0"
+          except = [
+            "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
+            "172.16.0.0/12", "192.0.0.0/24", "192.168.0.0/16", "198.18.0.0/15",
+            "224.0.0.0/3",
+          ]
+        }
+      }
       ports {
-        port     = "80"
         protocol = "TCP"
+        port     = "443"
+      }
+    }
+
+    egress {
+      to {
+        ip_block {
+          cidr = "0.0.0.0/0"
+        }
+      }
+      ports {
+        protocol = "UDP"
+        port     = "53"
+      }
+      ports {
+        protocol = "TCP"
+        port     = "53"
+      }
+    }
+  }
+}
+
+resource "kubernetes_config_map_v1" "proxy" {
+  metadata {
+    name      = "squid"
+    namespace = kubernetes_namespace.workspace.metadata[0].name
+  }
+  data = {
+    "squid.conf" = local.squid_conf
+  }
+}
+
+resource "kubernetes_service_v1" "proxy" {
+  metadata {
+    name      = "squid"
+    namespace = kubernetes_namespace.workspace.metadata[0].name
+  }
+  spec {
+    selector = local.proxy_labels
+    port {
+      name        = "squid"
+      port        = 3128
+      target_port = 3128
+    }
+  }
+}
+
+# A separate Pod, not a sidecar — so the workspace Pod's own NetworkPolicy
+# can allow egress to it by pod selector without needing to also trust
+# whatever else runs inside the workspace container.
+resource "kubernetes_pod_v1" "proxy" {
+  depends_on = [kubernetes_network_policy_v1.proxy_egress]
+
+  lifecycle {
+    replace_triggered_by = [kubernetes_config_map_v1.proxy]
+  }
+
+  metadata {
+    name      = "squid"
+    namespace = kubernetes_namespace.workspace.metadata[0].name
+    labels    = local.proxy_labels
+  }
+
+  spec {
+    automount_service_account_token = false
+    # No run_as_user/group pin — Canonical's rock-based ubuntu/squid image
+    # already runs as its own non-root user; forcing an unverified UID here
+    # risks a permission failure on whatever that actual UID turns out to be.
+    security_context {
+      run_as_non_root = true
+      seccomp_profile {
+        type = "RuntimeDefault"
+      }
+    }
+
+    container {
+      name              = "squid"
+      image             = "ubuntu/squid:7.2-26.04"
+      image_pull_policy = "IfNotPresent"
+
+      security_context {
+        allow_privilege_escalation = false
+        read_only_root_filesystem  = true
+        capabilities {
+          drop = ["ALL"]
+        }
+      }
+
+      resources {
+        requests = { cpu = "50m", memory = "64Mi" }
+        limits   = { cpu = "500m", memory = "256Mi" }
+      }
+
+      readiness_probe {
+        tcp_socket {
+          port = 3128
+        }
+        period_seconds = 2
+      }
+
+      volume_mount {
+        name       = "conf"
+        mount_path = "/etc/squid/squid.conf"
+        sub_path   = "squid.conf"
+        read_only  = true
+      }
+    }
+
+    volume {
+      name = "conf"
+      config_map {
+        name = kubernetes_config_map_v1.proxy.metadata[0].name
       }
     }
   }
@@ -177,9 +457,6 @@ resource "coder_agent" "main" {
     # Lets api-python's own `task build` print the exact port-forward command —
     # unset when api-python is run standalone outside a Coder workspace.
     CODER_WORKSPACE_NAME = data.coder_workspace.me.name
-    # Lets the agent-firewall wrapper authenticate to submit audit logs (same mechanism as coder-login).
-    CODER_SESSION_TOKEN = data.coder_workspace_owner.me.session_token
-    CODER_URL           = data.coder_workspace.me.access_url
   }
 
   # Blocking: agent doesn't report ready until startup script exits.
@@ -188,6 +465,20 @@ resource "coder_agent" "main" {
   startup_script = <<-EOT
     #!/bin/bash
     set -e
+
+    # ── Wait for the workspace NetworkPolicy to actually be enforced ──────────
+    # VPC CNI can apply a new Pod's NetworkPolicy up to ~30s late. Block the
+    # real network use below (git clone, pip install, docker build) until a
+    # direct call to the Kubernetes API server — which the NetworkPolicy
+    # denies — actually fails, so nothing can slip out through that window.
+    # Adapted from Coder's own reference template's start-agent.sh; simplified
+    # to a one-time gate since this script runs once, not continuously.
+    api="https://$KUBERNETES_SERVICE_HOST:$KUBERNETES_SERVICE_PORT/"
+    for i in $(seq 1 240); do
+      code=$(curl -sk -o /dev/null -w '%%{http_code}' --noproxy '*' --connect-timeout 0.3 -m 1 "$api" 2>/dev/null || true)
+      [[ -z "$code" ]] && break
+      sleep 0.25
+    done
 
     # $HOME/.venv/bin first so task run's bare uvicorn resolves there, not the system Python.
     mkdir -p "$HOME/.local/bin"
@@ -301,16 +592,13 @@ module "code_server" {
   settings   = { "workbench.colorTheme" = "Default Dark Modern" }
 }
 
-# ── AI agent — Claude Code behind Agent Firewall ────────────────────────────────
-# enable_ai_gateway authenticates via the owner's Coder session token — no API key issued.
+# ── AI agent — Claude Code ───────────────────────────────────────────────────────
+# enable_ai_gateway authenticates via the owner's Coder session token — no API key
+# issued. Containment is now the Pod-wide NetworkPolicy + Squid proxy above, not a
+# per-process wrapper — covers a plain terminal too, which Agent Firewall never did.
 # allowedProviders doesn't stop /login from completing — confirmed live, a personal
-# account can still sign in and gets stuck retrying (Agent Firewall blocks the
-# resulting traffic, but the session is unusable until `claude auth logout`).
-# forceLoginOrgUUID looked like a fix but isn't: it's an Anthropic Enterprise Admin
-# Console control and conflicts with a bearer-token env-based customEndpoint setup —
-# confirmed live, it refuses the normal session outright ("cannot be checked against
-# that policy"). No config-level fix exists; Agent Firewall blocking the resulting
-# traffic is the real backstop here.
+# account can still sign in and gets stuck retrying until `claude auth logout`; the
+# NetworkPolicy blocking the resulting traffic is the real backstop.
 module "claude-code" {
   source   = "registry.coder.com/coder/claude-code/coder"
   version  = "5.5.2"
@@ -325,36 +613,6 @@ module "claude-code" {
   }
 }
 
-# Default-deny — anything not listed below (e.g. an exfil attempt) is blocked and
-# logged as decision=deny. jail_type=nsjail: landjail needs Landlock ABI v4 (kernel
-# 6.7+), unavailable on this AMI's 6.1 kernel.
-module "agent-firewall" {
-  source   = "registry.coder.com/coder/agent-firewall/coder"
-  version  = "0.0.4"
-  agent_id = coder_agent.main.id
-
-  agent_firewall_config = <<-YAML
-    allowlist:
-      - domain=${local.coder_domain}
-      - domain=github.com
-      - domain=www.github.com
-      - domain=api.github.com
-      - domain=raw.githubusercontent.com
-      - domain=codeload.github.com
-      - domain=objects.githubusercontent.com
-      - domain=registry-1.docker.io
-      - domain=auth.docker.io
-      - domain=index.docker.io
-      - domain=production.cloudflare.docker.com
-      - domain=pypi.org
-      - domain=files.pythonhosted.org
-    jail_type: nsjail
-    log_dir: /tmp/agent_firewall_logs
-    log_level: warn
-    proxy_port: 8087
-  YAML
-}
-
 resource "coder_app" "claude_code" {
   agent_id     = coder_agent.main.id
   slug         = "claude-code"
@@ -366,14 +624,12 @@ resource "coder_app" "claude_code" {
     #!/usr/bin/env bash
     set -e
     export PATH="$HOME/.local/bin:$PATH"
-    # Module install scripts run async at boot — wait for both before exec.
-    until [ -x "${module.agent-firewall.agent_firewall_wrapper_path}" ] && command -v claude &>/dev/null; do
+    until command -v claude &>/dev/null; do
       sleep 1
     done
     cd "${local.repo_dir}"
     # The trust prompt is pre-accepted for this dir, not $HOME.
-    exec tmux new-session -A -s claude-code \
-      '"${module.agent-firewall.agent_firewall_wrapper_path}" --config="${module.agent-firewall.agent_firewall_config_path}" -- claude'
+    exec tmux new-session -A -s claude-code claude
   EOT
 }
 
@@ -407,6 +663,8 @@ resource "kubernetes_pod" "workspace" {
       run_as_non_root = true
       fs_group        = 1000
     }
+
+    runtime_class_name = data.coder_parameter.runtime.value == "gvisor" ? "gvisor" : null
 
     # Only set when routed to a cluster with a tainted workspaces pool.
     node_selector = var.team_node_pool != "" ? {
@@ -450,16 +708,17 @@ resource "kubernetes_pod" "workspace" {
       image   = "codercom/enterprise-base:ubuntu"
       command = ["/bin/bash", "-c", coder_agent.main.init_script]
 
-      # nsjail self-escalates via sudo/setpriv using these — not full privileged like dind.
-      security_context {
-        capabilities {
-          add = ["NET_ADMIN", "SYS_ADMIN"]
-        }
-      }
-
       env {
         name  = "CODER_AGENT_TOKEN"
         value = coder_agent.main.token
+      }
+
+      dynamic "env" {
+        for_each = local.proxy_env
+        content {
+          name  = env.key
+          value = env.value
+        }
       }
 
       resources {
@@ -493,6 +752,16 @@ resource "kubernetes_pod" "workspace" {
       env {
         name  = "DOCKER_TLS_CERTDIR"
         value = ""
+      }
+
+      # dockerd's own base-image pulls need the proxy too — it's a separate
+      # container from "workspace", so it doesn't inherit that one's env.
+      dynamic "env" {
+        for_each = local.proxy_env
+        content {
+          name  = env.key
+          value = env.value
+        }
       }
 
       args = ["--host=tcp://0.0.0.0:2375"]
