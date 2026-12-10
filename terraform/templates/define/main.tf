@@ -129,10 +129,17 @@ locals {
     "raw.githubusercontent.com",
     "codeload.github.com",
     "objects.githubusercontent.com",
+    # Release *asset* downloads (what go-task's/code-server's own installers
+    # fetch) redirect here specifically — a different CDN host than the
+    # objects.githubusercontent.com above. Confirmed live via curl -L.
+    "release-assets.githubusercontent.com",
     "registry-1.docker.io",
     "auth.docker.io",
     "index.docker.io",
     "production.cloudflare.docker.com",
+    # Docker Hub also serves blobs from this CloudFront host, not just the
+    # Cloudflare one above — confirmed live, a docker build failed on it.
+    "production.cloudfront.docker.com",
     "pypi.org",
     "files.pythonhosted.org",
     # Agent Firewall never wrapped startup_script or the claude-code module's
@@ -143,6 +150,10 @@ locals {
     "download.docker.com",
     "claude.ai",
     "downloads.claude.ai",
+    # code-server's own install script and extension marketplace — same
+    # reasoning, Agent Firewall never wrapped this either.
+    "code-server.dev",
+    "open-vsx.org",
   ]
 
   # Relay-only (TLS tunneled, never terminated — no CA cert to install
@@ -181,8 +192,8 @@ locals {
     HTTPS_PROXY = local.proxy_url
     http_proxy  = local.proxy_url
     https_proxy = local.proxy_url
-    NO_PROXY    = local.coder_host
-    no_proxy    = local.coder_host
+    NO_PROXY    = "${local.coder_host},localhost,127.0.0.1"
+    no_proxy    = "${local.coder_host},localhost,127.0.0.1"
   }
 }
 
@@ -363,6 +374,24 @@ resource "kubernetes_pod_v1" "proxy" {
 
   spec {
     automount_service_account_token = false
+
+    # Every node pool in this cluster is tainted — without this, Squid can
+    # never schedule anywhere at all. Same pool as the workspace Pod it
+    # serves, so it comes up on the same node.
+    node_selector = var.team_node_pool != "" ? {
+      "coder.com/node-pool" = var.team_node_pool
+    } : null
+
+    dynamic "toleration" {
+      for_each = var.team_node_pool != "" ? [var.team_node_pool] : []
+      content {
+        key      = "coder.com/node-pool"
+        operator = "Equal"
+        value    = toleration.value
+        effect   = "NoSchedule"
+      }
+    }
+
     # No run_as_user/group pin — Canonical's rock-based ubuntu/squid image
     # already runs as its own non-root user; forcing an unverified UID here
     # risks a permission failure on whatever that actual UID turns out to be.
@@ -378,9 +407,14 @@ resource "kubernetes_pod_v1" "proxy" {
       image             = "ubuntu/squid:7.2-26.04"
       image_pull_policy = "IfNotPresent"
 
+      # No read_only_root_filesystem — this image's entrypoint is Canonical's
+      # Pebble (a rock), which bakes its own service-plan files under
+      # /var/lib/pebble/default. A read-only root (or a volume mounted over
+      # that path to work around it) breaks Pebble's own startup — confirmed
+      # live, twice, with two different failures. Non-root and dropped
+      # capabilities are still real hardening without fighting the image.
       security_context {
         allow_privilege_escalation = false
-        read_only_root_filesystem  = true
         capabilities {
           drop = ["ALL"]
         }
@@ -469,14 +503,28 @@ resource "coder_agent" "main" {
     # ── Wait for the workspace NetworkPolicy to actually be enforced ──────────
     # VPC CNI can apply a new Pod's NetworkPolicy up to ~30s late. Block the
     # real network use below (git clone, pip install, docker build) until a
-    # direct call to the Kubernetes API server — which the NetworkPolicy
-    # denies — actually fails, so nothing can slip out through that window.
+    # direct, unproxied call to an arbitrary external address actually
+    # fails, so nothing can slip out through that window. Probes a plain
+    # external IP, not the Kubernetes API server — confirmed live that EKS's
+    # control-plane endpoint is reachable regardless of this NetworkPolicy,
+    # so it's not a valid signal for whether *this* policy is enforced yet.
     # Adapted from Coder's own reference template's start-agent.sh; simplified
     # to a one-time gate since this script runs once, not continuously.
-    api="https://$KUBERNETES_SERVICE_HOST:$KUBERNETES_SERVICE_PORT/"
     for i in $(seq 1 240); do
-      code=$(curl -sk -o /dev/null -w '%%{http_code}' --noproxy '*' --connect-timeout 0.3 -m 1 "$api" 2>/dev/null || true)
-      [[ -z "$code" ]] && break
+      # Check curl's own exit code, not an -w http-code output — a
+      # refused/timed-out connection prints a literal zero code, not an
+      # empty string.
+      curl -sk -o /dev/null --noproxy '*' --connect-timeout 0.3 -m 1 https://1.1.1.1/ 2>/dev/null || break
+      sleep 0.25
+    done
+
+    # Squid's own TCP port can accept connections (passing its readiness
+    # probe) slightly before it can actually proxy a request — confirmed
+    # live, a real CONNECT through it failed right after the above loop
+    # exited. Wait for an actual proxied request to succeed before trusting
+    # the proxy path for the real work below.
+    for i in $(seq 1 120); do
+      curl -sk -o /dev/null -m 3 https://github.com/ 2>/dev/null && break
       sleep 0.25
     done
 
@@ -509,8 +557,12 @@ resource "coder_agent" "main" {
     fi
 
     # tmux keeps the Claude Code session alive across browser disconnects — not in the base image.
+    # gVisor's sandboxed filesystem mounts nosuid, so sudo (setuid root) can
+    # fail here — confirmed live. Non-fatal: the rest of the workspace is
+    # more important than this one convenience.
     if ! command -v tmux &>/dev/null; then
-      sudo apt-get update -qq && sudo apt-get install -y -qq tmux
+      sudo apt-get update -qq && sudo apt-get install -y -qq tmux \
+        || echo "[warn] tmux install failed — Claude Code may not survive a browser disconnect"
     fi
 
     # ── Clone (or update) repository ───────────────────────────────────────────
