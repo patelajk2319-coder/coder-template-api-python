@@ -26,9 +26,10 @@ task logs                # tail startup logs
 
 Each workspace Pod can only reach the Coder control plane directly and
 everything else through a per-workspace Squid proxy (allowlisted domains
-only), enforced by a NetworkPolicy. A `gvisor` kernel-isolation option
-exists but isn't viable here — dockerd can't start under gVisor's
-sandboxed kernel (no netfilter/iptables support).
+only), enforced by a NetworkPolicy. No kernel-isolation (gVisor) option
+here, unlike the Podman sibling template — dockerd (dind) can't start
+under gVisor's sandboxed kernel (no netfilter/iptables support), so this
+template always shares the node kernel.
 
 ## Local API Access
 

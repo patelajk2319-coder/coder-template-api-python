@@ -52,24 +52,6 @@ data "coder_parameter" "repo_url" {
   mutable      = true
 }
 
-data "coder_parameter" "runtime" {
-  name         = "runtime"
-  display_name = "Kernel isolation"
-  description  = "The RuntimeClass of the workspace Pod. Needs gVisor installed on the cluster's workspaces node pool."
-  default      = "none"
-  type         = "string"
-  mutable      = false
-
-  option {
-    name  = "None (fastest, shares the node kernel)"
-    value = "none"
-  }
-  option {
-    name  = "gVisor"
-    value = "gvisor"
-  }
-}
-
 data "coder_parameter" "instance_size" {
   name         = "instance_size"
   display_name = "Workspace Size"
@@ -626,13 +608,10 @@ module "claude-code" {
   agent_id = coder_agent.main.id
   workdir  = local.repo_dir
 
-  install_claude_code = true
-  enable_ai_gateway   = true
-  # "managed_settings" writes the gateway token via sudo, which fails
-  # under gVisor's nosuid mount. Fall back to "environment" under gvisor —
-  # the NetworkPolicy above is the real backstop either way.
-  authentication_config = data.coder_parameter.runtime.value == "gvisor" ? "environment" : "managed_settings"
-  managed_settings = data.coder_parameter.runtime.value == "gvisor" ? null : {
+  install_claude_code   = true
+  enable_ai_gateway     = true
+  authentication_config = "managed_settings"
+  managed_settings = {
     allowedProviders = ["customEndpoint"]
   }
 }
@@ -690,7 +669,9 @@ resource "kubernetes_pod" "workspace" {
       fs_group        = 1000
     }
 
-    runtime_class_name = data.coder_parameter.runtime.value == "gvisor" ? "gvisor" : null
+    # No RuntimeClass override: dockerd (dind, below) needs netfilter/iptables,
+    # which gVisor's runsc doesn't implement, so this template always shares
+    # the node kernel. The Podman sibling template defaults to gVisor instead.
 
     # Only set when routed to a cluster with a tainted workspaces pool.
     node_selector = var.team_node_pool != "" ? {

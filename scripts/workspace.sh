@@ -45,8 +45,6 @@ echo "[----] Provisioning workspace '${WORKSPACE_NAME}' (template: api-python-wo
 # Every parameter must be passed explicitly, even ones with a default —
 # --yes only skips the final confirmation, not per-parameter prompts, so an
 # omitted parameter hangs forever reading a terminal that isn't there.
-# runtime is pinned to "none": dockerd (dind) needs netfilter/iptables,
-# which gVisor's runsc doesn't implement — the other option isn't viable here.
 BUILD_LOG="$(mktemp)"
 trap 'rm -f "${BUILD_LOG}"' EXIT
 
@@ -54,7 +52,6 @@ if coder create "${WORKSPACE_NAME}" \
   --template api-python-workspace \
   --parameter instance_size=medium \
   --parameter repo_url="${WORKSPACE_REPO}" \
-  --parameter runtime=none \
   --yes >"${BUILD_LOG}" 2>&1; then
   echo "[info] Workspace '${WORKSPACE_NAME}' created"
 else
