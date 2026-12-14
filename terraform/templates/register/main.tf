@@ -21,10 +21,7 @@ locals {
   }]
 
   # Tells the template which node pool to target on the external cluster
-  # that provisioner_tags routes it to — see terraform/templates/define's
-  # var.team_node_pool. Only one external cluster exists today, so this is
-  # a flat "tagged or not" coupling; a second one would need its own
-  # node-pool value, not just this boolean.
+  # provisioner_tags routes to — see define's var.team_node_pool.
   tf_vars = var.provisioner_tag == "" ? [] : [{
     name  = "team_node_pool"
     value = "workspaces"
